@@ -24,10 +24,12 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 B23_HOST = "b23.tv"
+BILI2233_HOST = "bili2233.cn"
+BILIBILI_SHORT_HOSTS = frozenset({B23_HOST, BILI2233_HOST})
 T_BILIBILI_HOST = "t.bilibili.com"
-B23_MAX_REDIRECTS = 5
-B23_EXPANSION_TIMEOUT_SECONDS = 10
-B23_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+BILIBILI_SHORT_MAX_REDIRECTS = 5
+BILIBILI_SHORT_EXPANSION_TIMEOUT_SECONDS = 10
+BILIBILI_SHORT_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 BV_RE = re.compile(r"[Bb][Vv][0-9A-Za-z]{10,}")
 AV_RE = re.compile(r"[Aa][Vv](\d+)")
 EP_PATH_RE = re.compile(r"/bangumi/play/ep(\d+)", re.IGNORECASE)
@@ -118,8 +120,12 @@ MIXIN_KEY_ENC_TAB = [
 ]
 
 
-class B23ExpansionError(RuntimeError):
-    """Raised when a B23 short URL cannot be expanded to a trusted target."""
+class BilibiliShortUrlExpansionError(RuntimeError):
+    """Raised when a Bilibili short URL cannot reach a trusted target."""
+
+
+# Keep the old exception name for code that imported the B23-specific symbol.
+B23ExpansionError = BilibiliShortUrlExpansionError
 
 
 def _is_trusted_bilibili_host(hostname: str) -> bool:
@@ -136,8 +142,21 @@ def _url_hostname(url: str) -> str:
         return ""
 
 
-def _is_b23_url(url: str) -> bool:
-    return _url_hostname(url) == B23_HOST
+def _is_bilibili_short_url(url: str) -> bool:
+    """Accept only Bilibili's exact known short-link hosts over HTTP(S)."""
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and parsed.hostname is not None
+        and parsed.hostname.lower().rstrip(".") in BILIBILI_SHORT_HOSTS
+        and parsed.username is None
+        and parsed.password is None
+        and port is None
+    )
 
 
 def _is_t_bilibili_url(url: str) -> bool:
@@ -617,8 +636,8 @@ class BilibiliParser(BaseVideoParser):
             return False
         if parsed.scheme.lower() not in {"http", "https"}:
             return False
-        if hostname == B23_HOST:
-            logger.debug(f"[{self.name}] can_parse: 匹配b23短链 {url}")
+        if _is_bilibili_short_url(url):
+            logger.debug(f"[{self.name}] can_parse: 匹配B站短链 {url}")
             return True
         if not _is_trusted_bilibili_host(hostname):
             return False
@@ -669,10 +688,10 @@ class BilibiliParser(BaseVideoParser):
         result_links_set = set()
         seen_ids = set()
 
-        # b23 短链的 slug 只可能是字母数字，用白名单避免把紧跟的中文吃进链接
-        b23_pattern = r"https?://[Bb]23\.tv/[0-9A-Za-z]+"
-        b23_links = re.findall(b23_pattern, text, re.IGNORECASE)
-        result_links_set.update(b23_links)
+        # B站短链 slug 使用字母数字白名单，避免把紧跟的中文吃进链接。
+        short_link_pattern = r"https?://(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+"
+        short_links = re.findall(short_link_pattern, text, re.IGNORECASE)
+        result_links_set.update(short_links)
 
         bilibili_domains = r"(?:www|m|mobile)\.bilibili\.com"
 
@@ -816,8 +835,10 @@ class BilibiliParser(BaseVideoParser):
             logger.debug(f"[{self.name}] extract_links: 未提取到链接")
         return result
 
-    async def expand_b23(self, url: str, session: aiohttp.ClientSession) -> str:
-        """展开b23短链
+    async def expand_bilibili_short_url(
+        self, url: str, session: aiohttp.ClientSession
+    ) -> str:
+        """展开 b23.tv / bili2233.cn 短链并校验每个跳转目标。
 
         Args:
             url: 原始URL
@@ -827,13 +848,13 @@ class BilibiliParser(BaseVideoParser):
             非短链原样返回；短链成功时返回经过校验的 B 站目标 URL。
 
         Raises:
-            B23ExpansionError: 短链请求失败，或最终响应不是可信 B 站目标。
+            BilibiliShortUrlExpansionError: 短链请求失败，或最终响应不是可信 B 站目标。
         """
-        if not _is_b23_url(url):
+        if not _is_bilibili_short_url(url):
             return url
         parsed_input = urlparse(url)
         if parsed_input.scheme.lower() not in {"http", "https"}:
-            raise B23ExpansionError("B23 短链展开失败：仅支持 HTTP(S) URL")
+            raise BilibiliShortUrlExpansionError("B站短链展开失败：仅支持 HTTP(S) URL")
 
         headers = {
             "User-Agent": UA,
@@ -841,9 +862,9 @@ class BilibiliParser(BaseVideoParser):
             "Accept-Encoding": "gzip, deflate",
         }
         current_url = url
-        deadline = time.monotonic() + B23_EXPANSION_TIMEOUT_SECONDS
+        deadline = time.monotonic() + BILIBILI_SHORT_EXPANSION_TIMEOUT_SECONDS
         try:
-            for redirect_count in range(B23_MAX_REDIRECTS):
+            for redirect_count in range(BILIBILI_SHORT_MAX_REDIRECTS):
                 remaining_timeout = deadline - time.monotonic()
                 if remaining_timeout <= 0:
                     raise asyncio.TimeoutError
@@ -855,43 +876,49 @@ class BilibiliParser(BaseVideoParser):
                 ) as response:
                     response.raise_for_status()
                     status = int(getattr(response, "status", 0) or 0)
-                    if status not in B23_REDIRECT_STATUSES:
+                    if status not in BILIBILI_SHORT_REDIRECT_STATUSES:
                         if redirect_count == 0:
-                            raise B23ExpansionError(
-                                "B23 短链展开失败：服务端未返回重定向"
+                            raise BilibiliShortUrlExpansionError(
+                                "B站短链展开失败：服务端未返回重定向"
                             )
-                        raise B23ExpansionError(
-                            "B23 短链展开失败：目标不是受支持的 B 站作品"
+                        raise BilibiliShortUrlExpansionError(
+                            "B站短链展开失败：目标不是受支持的 B 站作品"
                         )
 
                     response_headers = getattr(response, "headers", {}) or {}
                     location = str(response_headers.get("Location", "") or "").strip()
                     if not location:
-                        raise B23ExpansionError(
-                            "B23 短链展开失败：重定向响应缺少 Location"
+                        raise BilibiliShortUrlExpansionError(
+                            "B站短链展开失败：重定向响应缺少 Location"
                         )
                     expanded_url = urljoin(current_url, location)
 
                 parsed_target = urlparse(expanded_url)
                 target_host = _url_hostname(expanded_url)
                 if parsed_target.scheme.lower() not in {"http", "https"}:
-                    raise B23ExpansionError("B23 短链展开失败：目标协议不受信任")
-                if target_host == B23_HOST:
+                    raise BilibiliShortUrlExpansionError("B站短链展开失败：目标协议不受信任")
+                if _is_bilibili_short_url(expanded_url):
                     current_url = expanded_url
                     continue
                 if not _is_trusted_bilibili_host(target_host):
-                    raise B23ExpansionError("B23 短链展开失败：目标不是可信 B 站域名")
+                    raise BilibiliShortUrlExpansionError("B站短链展开失败：目标不是可信 B 站域名")
                 if self.can_parse(expanded_url) or is_live_url(expanded_url):
                     return expanded_url
                 current_url = expanded_url
 
-            raise B23ExpansionError("B23 短链展开失败：重定向次数过多")
+            raise BilibiliShortUrlExpansionError("B站短链展开失败：重定向次数过多")
         except asyncio.CancelledError:
             raise
-        except B23ExpansionError:
+        except BilibiliShortUrlExpansionError:
             raise
         except Exception as exc:
-            raise B23ExpansionError(f"B23 短链展开失败：{type(exc).__name__}") from exc
+            raise BilibiliShortUrlExpansionError(
+                f"B站短链展开失败：{type(exc).__name__}"
+            ) from exc
+
+    async def expand_b23(self, url: str, session: aiohttp.ClientSession) -> str:
+        """Backward-compatible name for the shared Bilibili short-link expander."""
+        return await self.expand_bilibili_short_url(url, session)
 
     def extract_p(self, url: str) -> int:
         """提取分P序号
@@ -1315,7 +1342,7 @@ class BilibiliParser(BaseVideoParser):
         if not video_url and origin_major:
             video_url = self._extract_polymer_video_url(origin_major)
 
-        display_url = original_url if _is_b23_url(original_url) else url
+        display_url = original_url if _is_bilibili_short_url(original_url) else url
         referer = url
         origin = "https://www.bilibili.com"
         image_headers, video_headers = self._build_media_headers(
@@ -2341,8 +2368,8 @@ class BilibiliParser(BaseVideoParser):
         """
         original_url = url
 
-        if _is_b23_url(url):
-            expanded_url = await self.expand_b23(url, session)
+        if _is_bilibili_short_url(url):
+            expanded_url = await self.expand_bilibili_short_url(url, session)
 
             if not (
                 _is_bilibili_opus_url(expanded_url) or _is_t_bilibili_url(expanded_url)
@@ -2557,7 +2584,11 @@ class BilibiliParser(BaseVideoParser):
                 else:
                     final_timestamp = timestamp
 
-                dynamic_url = original_url if _is_b23_url(original_url) else url
+                dynamic_url = (
+                    original_url
+                    if _is_bilibili_short_url(original_url)
+                    else url
+                )
                 if dynamic_url and origin_url and dynamic_url != origin_url:
                     final_url = f"{dynamic_url} ({origin_url})"
                 else:
@@ -2620,7 +2651,11 @@ class BilibiliParser(BaseVideoParser):
                     referer=referer, origin=origin, cookie_header=cookie_header
                 )
                 result = {
-                    "url": original_url if _is_b23_url(original_url) else url,
+                    "url": (
+                        original_url
+                        if _is_bilibili_short_url(original_url)
+                        else url
+                    ),
                     "title": final_title,
                     "author": author,
                     "desc": final_desc,
@@ -2667,7 +2702,7 @@ class BilibiliParser(BaseVideoParser):
                     elif isinstance(pic, str):
                         image_urls.append([pic])
 
-        display_url = original_url if _is_b23_url(original_url) else url
+        display_url = original_url if _is_bilibili_short_url(original_url) else url
 
         referer = url
         origin = "https://www.bilibili.com"
@@ -2765,10 +2800,10 @@ class BilibiliParser(BaseVideoParser):
                 )
         logger.debug(f"[{self.name}] parse_bilibili_minimal: 开始处理 {url}")
         original_url = url
-        page_url = await self.expand_b23(url, session)
+        page_url = await self.expand_bilibili_short_url(url, session)
         if page_url != url:
             logger.debug(
-                f"[{self.name}] parse_bilibili_minimal: b23短链展开 {url} -> {page_url}"
+                f"[{self.name}] parse_bilibili_minimal: B站短链展开 {url} -> {page_url}"
             )
 
         if cookie_header_override is not None:
@@ -2971,7 +3006,11 @@ class BilibiliParser(BaseVideoParser):
                 referer=referer, origin=origin, cookie_header=cookie_header
             )
             result = {
-                "url": original_url if _is_b23_url(original_url) else page_url,
+                "url": (
+                    original_url
+                    if _is_bilibili_short_url(original_url)
+                    else page_url
+                ),
                 "bvid": bvid,
 
                 "title": info.get("title", ""),
@@ -3003,8 +3042,8 @@ class BilibiliParser(BaseVideoParser):
                     )
                 return result
             raise RuntimeError(f"无法获取视频直链: {url}")
-        is_b23_short = _is_b23_url(original_url)
-        display_url = original_url if is_b23_short else page_url
+        is_short_link = _is_bilibili_short_url(original_url)
+        display_url = original_url if is_short_link else page_url
 
         referer = page_url
         origin = "https://www.bilibili.com"

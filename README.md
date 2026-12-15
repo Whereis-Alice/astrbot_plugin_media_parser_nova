@@ -26,7 +26,7 @@
 
 | 平台 | 支持内容 | 常见链接 |
 | --- | --- | --- |
-| B 站 | 视频、图片、动态、番剧、文本、热评 | `b23.tv`、`bilibili.com/video`、`bilibili.com/opus` |
+| B 站 | 视频、图片、动态、番剧、文本、热评 | `b23.tv`、`bili2233.cn`、`bilibili.com/video`、`bilibili.com/opus` |
 | 抖音 | 视频、图集、文本 | `v.douyin.com`、`douyin.com/video`、`douyin.com/note` |
 | TikTok | 视频、图集、文本、热评 | `vm.tiktok.com`、`tiktok.com/@.../video` |
 | 快手 | 视频、图片、文本 | `v.kuaishou.com`、`kuaishou.com`、`gifshow.com` |

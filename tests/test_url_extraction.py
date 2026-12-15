@@ -2,7 +2,10 @@
 
 import unittest
 
-from nova_core.parser.platform.bilibili import BilibiliParser
+from nova_core.parser.platform.bilibili import (
+    BilibiliParser,
+    BilibiliShortUrlExpansionError,
+)
 from nova_core.parser.utils import trim_url_tail
 
 
@@ -65,6 +68,81 @@ class B23LinkExtractionTests(unittest.TestCase):
         links = self.parser.extract_links("看看这个 https://b23.tv/5AeLOCA 挺有意思")
 
         self.assertIn("https://b23.tv/5AeLOCA", links)
+
+
+class Bili2233ShortLinkTests(unittest.TestCase):
+    """The bili2233.cn share link uses the regular trusted Bilibili parser."""
+
+    def setUp(self) -> None:
+        self.parser = BilibiliParser()
+
+    def test_extracts_link_with_chinese_text_glued_to_slug(self) -> None:
+        url = "https://bili2233.cn/vy1ASbC"
+        links = self.parser.extract_links(url + "媒体解析")
+
+        self.assertIn(url, links)
+        self.assertNotIn(url + "媒体解析", links)
+
+    def test_only_exact_short_link_hostname_is_accepted(self) -> None:
+        self.assertTrue(self.parser.can_parse("https://bili2233.cn/vy1ASbC"))
+        self.assertFalse(self.parser.can_parse("https://evilbili2233.cn/vy1ASbC"))
+        self.assertFalse(
+            self.parser.can_parse("https://bili2233.cn.evil.test/vy1ASbC")
+        )
+        self.assertFalse(self.parser.can_parse("https://bili2233.cn:8443/vy1ASbC"))
+
+
+class _RedirectResponse:
+    def __init__(self, status: int, location: str):
+        self.status = status
+        self.headers = {"Location": location}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+class _RedirectSession:
+    def __init__(self, *responses: _RedirectResponse):
+        self.responses = list(responses)
+        self.requested_urls = []
+
+    def get(self, url: str, **kwargs):
+        self.requested_urls.append(url)
+        return self.responses.pop(0)
+
+
+class Bili2233ExpansionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expands_to_a_bilibili_video_after_relative_redirect(self) -> None:
+        session = _RedirectSession(
+            _RedirectResponse(302, "https://www.bilibili.com/redirect"),
+            _RedirectResponse(301, "/video/BV1hhUNzTEMa/?share_from=ios"),
+        )
+
+        target = await BilibiliParser().expand_bilibili_short_url(
+            "https://bili2233.cn/vy1ASbC", session
+        )
+
+        self.assertEqual(
+            target,
+            "https://www.bilibili.com/video/BV1hhUNzTEMa/?share_from=ios",
+        )
+        self.assertEqual(len(session.requested_urls), 2)
+
+    async def test_rejects_redirect_to_untrusted_hostname(self) -> None:
+        session = _RedirectSession(
+            _RedirectResponse(302, "https://example.com/collect")
+        )
+
+        with self.assertRaises(BilibiliShortUrlExpansionError):
+            await BilibiliParser().expand_bilibili_short_url(
+                "https://bili2233.cn/vy1ASbC", session
+            )
 
 
 if __name__ == "__main__":
